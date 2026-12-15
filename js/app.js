@@ -704,6 +704,7 @@
     const r = bd.last;
     const k = bd.n / 4;
     const [da, db] = await Promise.all([C.digest(bd.algo, C.utf8(r.a)), C.digest(bd.algo, C.utf8(r.b))]);
+    if (bd.last !== r) return;
     const [ha, hb] = [C.toHex(da), C.toHex(db)];
     $('bd-result').hidden = false;
     $('bd-pair-note').textContent = t('bd.pairNote', { tries: fmtNum(r.tries), n: bd.n, hex: ha.slice(0, k) });
@@ -736,10 +737,9 @@
     const algo = $('bd-algo').value;
     const n = Number($('bd-bits').value);
     const trials = Number($('bd-trials').value);
-    Object.assign(bd, { stop: false, samples: [], last: null, n, algo, progress: null, status: [] });
+    resetBd();
+    Object.assign(bd, { stop: false, n, algo });
     setBdRunning(true);
-    show('bd-status', []);
-    $('bd-result').hidden = true;
     const base = C.toHex(crypto.getRandomValues(new Uint8Array(4)));
     let lastYield = performance.now();
     let lastPaint = 0;
@@ -776,7 +776,14 @@
   $('bd-stop').addEventListener('click', () => {
     bd.stop = true;
   });
-  for (const id of ['bd-bits', 'bd-trials']) $(id).addEventListener('change', renderBdEstimate);
+  function resetBd() {
+    Object.assign(bd, { samples: [], last: null, status: [], progress: null });
+    show('bd-status', []);
+    renderBdProgress();
+    renderBdEstimate();
+    renderBd();
+  }
+  for (const id of ['bd-algo', 'bd-bits', 'bd-trials']) $(id).addEventListener('change', resetBd);
 
   // ===== 拡散の測定（統計アバランシェ・SAC 行列） =====
   const df = { running: false, result: null, status: [], progress: null };
@@ -806,6 +813,7 @@
     if (!r) {
       $('df-result').hidden = true;
       for (const id of ['df-hist-summary', 'df-sac-summary']) $(id).textContent = '';
+      for (const id of ['df-hist', 'df-sac']) $(id).removeAttribute('aria-label');
       $('df-stats').replaceChildren();
       return;
     }
@@ -859,9 +867,8 @@
     const algo = $('df-algo').value;
     const rounds = Number($('df-rounds').value);
     const inputs = Number($('df-inputs').value);
-    df.status = [];
+    resetDf();
     df.progress = { done: 0, inputs };
-    show('df-status', []);
     setDfRunning(true);
     let lastYield = performance.now();
     let lastPaint = 0;
@@ -889,7 +896,14 @@
     }
   }
   $('df-run').addEventListener('click', runDf);
-  for (const id of ['df-algo', 'df-inputs']) $(id).addEventListener('change', renderDfControls);
+  function resetDf() {
+    df.status = [];
+    df.result = null;
+    show('df-status', []);
+    renderDfControls();
+    renderDf();
+  }
+  for (const id of ['df-algo', 'df-inputs', 'df-rounds']) $(id).addEventListener('change', resetDf);
 
   // 結果の文（判定や件数）は、言語を切り替えたら今の結果から作り直す
   function renderDfStatus() {
@@ -919,7 +933,7 @@
   const ART_CELLS = C.ART_W * C.ART_H;
   let fpSeq = 0;
   let fpLast = null;
-  const fpSearch = { running: false, result: null, status: [] };
+  const fpSearch = { running: false, result: null, status: [], revision: 0 };
 
   // SSH の公開鍵では MD5 と SHA-256 だけ（ssh-keygen と同じ）。指紋そのものではハッシュを使わない
   function syncFpAlgo() {
@@ -1015,7 +1029,10 @@
   function renderFpSearch() {
     const r = fpSearch.result;
     $('fp-search-result').hidden = !r;
-    if (!r) return;
+    if (!r) {
+      for (const id of ['fp-search-note', 'fp-search-a', 'fp-search-b', 'fp-search-fp']) $(id).textContent = '';
+      return;
+    }
     $('fp-search-note').textContent = t('fp.searchNote', { tries: fmtNum(r.tries), same: r.best.same, cells: ART_CELLS, index: fmtNum(r.best.index + 1) });
     const best = { digest: r.best.digest, title: '', fallback: '', hashName: r.target.hashName };
     artInto($('fp-search-a'), r.target, null, 'name.fpA');
@@ -1031,12 +1048,15 @@
       return;
     }
     const target = fpLast.a;
+    const revision = fpSearch.revision;
+    const cancelled = new Error('cancelled');
     const tries = Number($('fp-tries').value);
     fpSearch.running = true;
     $('fp-search').disabled = true;
     let done = 0;
     let lastYield = performance.now();
     const pause = () => {
+      if (revision !== fpSearch.revision) throw cancelled;
       done += 500;
       if (performance.now() - lastYield < 30) return null;
       lastYield = performance.now();
@@ -1045,9 +1065,12 @@
     };
     try {
       const best = await C.similarArtSearch({ target: target.digest, tries, randomBytes: (k) => crypto.getRandomValues(new Uint8Array(k)), pause });
+      if (revision !== fpSearch.revision) return;
       fpSearch.result = { target, best, tries };
       fpSearch.status = [];
       renderFpSearch();
+    } catch (error) {
+      if (error !== cancelled) throw error;
     } finally {
       fpSearch.running = false;
       $('fp-search').disabled = false;
@@ -1055,20 +1078,35 @@
     }
   }
 
-  $('fp-mode').addEventListener('change', renderFp);
-  $('fp-algo').addEventListener('change', renderFp);
-  for (const id of ['fp-a', 'fp-b']) $(id).addEventListener('input', renderFp);
+  // 探す対象は入力A。Bの編集や言語の切り替えでは結果を残す。
+  function resetFpSearch() {
+    fpSearch.revision++;
+    fpSearch.result = null;
+    fpSearch.status = [];
+    show('fp-search-status', []);
+    renderFpSearch();
+  }
+  function changeFpTarget() {
+    fpLast = null;
+    resetFpSearch();
+    return renderFp();
+  }
+  $('fp-mode').addEventListener('change', changeFpTarget);
+  $('fp-algo').addEventListener('change', changeFpTarget);
+  $('fp-a').addEventListener('input', changeFpTarget);
+  $('fp-b').addEventListener('input', renderFp);
+  $('fp-tries').addEventListener('change', resetFpSearch);
   $('fp-sample').addEventListener('click', () => {
     const [a, b] = FP_SAMPLES[$('fp-mode').value];
     $('fp-a').value = a;
     $('fp-b').value = b;
-    renderFp();
+    changeFpTarget();
   });
   $('fp-loss-load').addEventListener('click', () => {
     $('fp-mode').value = 'fp';
     $('fp-a').value = C.LOSS_FIG19[0];
     $('fp-b').value = C.LOSS_FIG19[Number($('fp-loss').value)];
-    renderFp();
+    changeFpTarget();
   });
   $('fp-search').addEventListener('click', runFpSearch);
 

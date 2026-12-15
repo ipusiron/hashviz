@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import vm from 'node:vm';
 import { read, load } from './load.js';
 
 const html = read('index.html');
@@ -10,6 +11,70 @@ const C = load('js/hashviz-core.js').HashVizCore;
 const SCRIPTS = ['js/app.js', 'js/draw.js', 'js/hashviz-core.js', 'js/messages.js', 'js/i18n.js', 'js/theme.js', 'js/theme-init.js'];
 const ids = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1]));
 const TABS = ['avalanche', 'diffusion', 'viz', 'collision', 'birthday', 'fingerprint', 'glossary'];
+
+// UIの状態遷移にだけ注目する。計算部のテストは core.test.js、描画の確認はブラウザーで行う。
+function setupPage(overrides = {}) {
+  const element = () => ({
+    value: '', hidden: true, options: [], selectedOptions: [], children: [], handlers: {},
+    get parentElement() { return this; },
+    setAttribute() {}, removeAttribute() {},
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+    addEventListener(event, fn) { this.handlers[event] = fn; },
+    fire(event) { return this.handlers[event](); }
+  });
+  const elements = new Map([...ids].map((id) => [id, element()]));
+  const get = (id) => elements.get(id);
+  const fields = {
+    'bd-algo': 'MD5', 'bd-bits': '8', 'bd-trials': '1', 'df-inputs': '100', 'df-algo': 'ToyHash16', 'fp-mode': 'fp', 'fp-tries': '1000'
+  };
+  for (const [id, value] of Object.entries(fields)) get(id).value = value;
+  vm.runInNewContext(read('js/app.js'), {
+    document: { getElementById: get, createElement: element, createTextNode: element, addEventListener() {} },
+    window: {}, ResizeObserver: class { observe() {} }, crypto, performance, setTimeout,
+    HashVizMessages: { t: (key) => key }, HashVizI18n: { init() {}, applyStaticText() {} }, HashVizTheme: { refresh() {} },
+    HashVizDraw: { identicon() {} },
+    HashVizCore: {
+      ...C, SAMPLES: [{ id: '', sources: [] }], parseInput: () => ({ ok: false, error: 'empty' }),
+      birthdaySearch: async () => ({ tries: 1, a: 'a', b: 'b' }), ...overrides
+    }
+  });
+  return get;
+}
+
+test('拡散と誕生日の測定条件を変えたら、以前の結果と進捗を解除する', async () => {
+  const get = setupPage();
+  for (const id of ['df-algo', 'df-rounds', 'df-inputs', 'bd-algo', 'bd-bits', 'bd-trials']) {
+    const prefix = id.slice(0, 2);
+    await get(prefix + '-run').fire('click');
+    assert.equal(get(prefix + '-result').hidden, false, id);
+    get(id).fire('change');
+    assert.equal(get(prefix + '-result').hidden, true, id);
+    assert.equal(get(prefix + '-stats').children.length, 0);
+    assert.equal(get(prefix + '-status').children.length, 0);
+    assert.equal(get(prefix + '-progress').textContent, '');
+  }
+});
+
+test('入力Aの変更前に始まった指紋の結果を捨てる。入力Bの変更では保持する', async () => {
+  const { promise, resolve } = Promise.withResolvers();
+  const get = setupPage({ similarArtSearch: () => promise });
+  get('fp-a').value = C.LOSS_FIG19[0];
+  await get('fp-a').fire('input');
+  const first = get('fp-search').fire('click');
+  get('fp-a').value = C.LOSS_FIG19[1];
+  await get('fp-a').fire('input');
+  resolve({ index: 0, same: 2, digest: new Uint8Array(16) });
+  await first;
+  assert.equal(get('fp-search-result').hidden, true);
+  assert.equal(get('fp-search').disabled, false);
+  await get('fp-search').fire('click');
+  get('fp-b').value = C.LOSS_FIG19[0];
+  await get('fp-b').fire('input');
+  assert.equal(get('fp-search-result').hidden, false);
+  get('fp-tries').fire('change');
+  assert.equal(get('fp-search-result').hidden, true);
+});
 
 test('CSP はスクリプト・スタイルを同じ場所のファイルだけに限り、unsafe-inline と外部の通信を許さない', () => {
   const csp = html.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/)[1];
